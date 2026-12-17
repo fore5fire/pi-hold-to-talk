@@ -4,9 +4,9 @@
  * Hold Space to dictate, release to transcribe — using the installed
  * @earendil-works/pi-voice extension for capture and transcription.
  *
- * Enable with /hold-to-talk. While enabled, Space in the prompt editor is a
- * push-to-talk key; Shift+Space still types a literal space. Disable the mode
- * (or run /hold-to-talk off) to get normal Spacebar typing back.
+ * Normal typing keeps working: a Space tap inserts a space immediately. Only
+ * when Space is held past a short warmup does the inserted space get removed
+ * and recording begin, Claude Code-style.
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -28,8 +28,10 @@ const STATUS_KEY = "hold-to-talk";
 const EDITOR_FACTORY_MARK = Symbol.for("pi-hold-to-talk.editor-factory");
 const EDITOR_WRAPPED_MARK = Symbol.for("pi-hold-to-talk.editor-wrapped");
 
+/** How long Space must be held before it becomes push-to-talk instead of a tap. */
+const WARMUP_MS = 300;
 /** Pi Voice can take a moment to load its runtime and open the microphone. */
-const MIN_START_SETTLE_MS = 1000;
+const MIN_START_SETTLE_MS = 900;
 /** Avoid colliding with Pi Voice's exclusive transcription operation. */
 const STOP_COOLDOWN_MS = 350;
 
@@ -38,7 +40,7 @@ type EditorFactory = NonNullable<
 >;
 type Editor = ReturnType<EditorFactory>;
 
-type Phase = "idle" | "starting" | "settling" | "cooldown";
+type Phase = "idle" | "warmup" | "starting" | "settling" | "cooldown";
 type VoiceLookup =
   | { ok: true; command: string }
   | { ok: false; reason: string };
@@ -79,8 +81,11 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
   let context: ExtensionContext | undefined;
   let unsubscribeInput: (() => void) | undefined;
   let installTimer: ReturnType<typeof setTimeout> | undefined;
+  let warmupTimer: ReturnType<typeof setTimeout> | undefined;
   let settleTimer: ReturnType<typeof setTimeout> | undefined;
   let cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+  let pendingRemoveSpace: (() => void) | undefined;
+  let pendingCommand: string | undefined;
   let phase: Phase = "idle";
   let holding = false;
   let pressStartedAt = 0;
@@ -94,17 +99,28 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
   }
 
   function resetState(): void {
+    warmupTimer = clearTimer(warmupTimer);
     settleTimer = clearTimer(settleTimer);
     cooldownTimer = clearTimer(cooldownTimer);
+    pendingRemoveSpace = undefined;
+    pendingCommand = undefined;
     phase = "idle";
     holding = false;
   }
 
-  function updateStatus(ctx: ExtensionContext): void {
-    if (ctx.mode !== "tui" || !ctx.hasUI) return;
+  function updateStatus(ctx: ExtensionContext | undefined): void {
+    if (!ctx || ctx.mode !== "tui" || !ctx.hasUI) return;
     ctx.ui.setStatus(
       STATUS_KEY,
       enabled ? ctx.ui.theme.fg("accent", "hold-to-talk: hold Space") : undefined,
+    );
+  }
+
+  function showListeningStatus(ctx: ExtensionContext | undefined): void {
+    if (!ctx || ctx.mode !== "tui" || !ctx.hasUI) return;
+    ctx.ui.setStatus(
+      STATUS_KEY,
+      ctx.ui.theme.fg("accent", "hold-to-talk: listening..."),
     );
   }
 
@@ -165,6 +181,28 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
     );
   }
 
+  function beginRecordingAfterWarmup(): void {
+    warmupTimer = undefined;
+    if (phase !== "warmup") return;
+    const removeSpace = pendingRemoveSpace;
+    const command = pendingCommand;
+    pendingRemoveSpace = undefined;
+    pendingCommand = undefined;
+
+    // Remove the space that was inserted on keydown — this press is a hold.
+    removeSpace?.();
+    if (!command) {
+      phase = "idle";
+      return;
+    }
+
+    holding = true;
+    pressStartedAt = Date.now();
+    phase = "starting";
+    showListeningStatus(context);
+    sendVoiceCommand(command);
+  }
+
   function finishHold(): void {
     holding = false;
     const lookup = findVoiceCommand();
@@ -172,6 +210,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
       settleTimer = undefined;
       if (!lookup.ok) {
         phase = "idle";
+        updateStatus(context);
         return;
       }
       sendVoiceCommand(lookup.command);
@@ -181,6 +220,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
         cooldownTimer = undefined;
         if (phase === "cooldown") phase = "idle";
       }, STOP_COOLDOWN_MS);
+      updateStatus(context);
     };
 
     const elapsed = Date.now() - pressStartedAt;
@@ -196,23 +236,36 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
 
   /**
    * Registered once per session, before Pi Voice registers its own recording
-   * key listener. It consumes Space repeat/release events while holding so
-   * Pi Voice's default Space-to-stop binding cannot fire on key-up repeats.
+   * key listener. It consumes Space repeats/releases during warmup/hold so
+   * Pi Voice's default Space-to-stop binding cannot fire on key repeat, while
+   * a quick tap simply leaves the inserted space in the editor.
    */
   function onTerminalInput(data: string) {
     if (!enabled) return undefined;
     if (!isSpace(data)) return undefined;
 
     if (isKeyRepeat(data)) {
-      return holding || phase !== "idle" ? { consume: true } : undefined;
+      return phase === "warmup" ||
+        phase === "starting" ||
+        phase === "settling"
+        ? { consume: true }
+        : undefined;
     }
 
     if (isKeyRelease(data)) {
+      if (phase === "warmup") {
+        // Released during warmup: it was a normal Space tap. Keep the space.
+        warmupTimer = clearTimer(warmupTimer);
+        pendingRemoveSpace = undefined;
+        pendingCommand = undefined;
+        phase = "idle";
+        return { consume: true };
+      }
       if (holding) {
         finishHold();
         return { consume: true };
       }
-      return phase !== "idle" ? { consume: true } : undefined;
+      return undefined;
     }
 
     // Presses are handled in the editor wrapper so overlays keep their own
@@ -238,19 +291,8 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
         return;
       }
 
-      // Keep slash-command typing usable (e.g. /hold-to-talk off).
-      const getText = (editor as unknown as { getText?: () => string })
-        .getText;
-      if (
-        typeof getText === "function" &&
-        getText.call(editor).trimStart().startsWith("/")
-      ) {
-        original(data);
-        return;
-      }
-
-      // Respect modal editors (e.g. pi-vim): Space is a command outside
-      // insert mode, as in Claude Code.
+      // Respect modal editors (e.g. pi-vim): Space stays a vim command
+      // outside insert mode, as in Claude Code.
       const getMode = (editor as unknown as { getMode?: () => string }).getMode;
       if (typeof getMode === "function" && getMode.call(editor) !== "insert") {
         original(data);
@@ -259,30 +301,36 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
 
       const ctx = context;
       if (!ctx) {
-        original(data);
+        original(" ");
         return;
       }
+
+      // Keep slash-command typing usable (e.g. /hold-to-talk off).
+      const getText = (editor as unknown as { getText?: () => string })
+        .getText;
+      const inSlashCommand =
+        typeof getText === "function" &&
+        getText.call(editor).trimStart().startsWith("/");
+
+      // Insert the space immediately so ordinary typing never lags.
+      original(" ");
+
+      if (inSlashCommand) return;
+      if (phase !== "idle") return;
 
       if (!isKittyProtocolActive()) {
         warnProtocolOnce(ctx);
-        original(data);
         return;
-      }
-
-      if (phase !== "idle") {
-        return; // consume while starting/settling/cooling down
       }
 
       const lookup = findVoiceCommand();
-      if (!lookup.ok) {
-        ctx.ui.notify(lookup.reason, "warning");
-        return;
-      }
+      if (!lookup.ok) return; // leave it as a normal typed space
 
-      holding = true;
-      pressStartedAt = Date.now();
-      phase = "starting";
-      sendVoiceCommand(lookup.command);
+      pendingRemoveSpace = () => original("\x7f");
+      pendingCommand = lookup.command;
+      phase = "warmup";
+      warmupTimer = clearTimer(warmupTimer);
+      warmupTimer = setTimeout(beginRecordingAfterWarmup, WARMUP_MS);
     };
 
     marked[EDITOR_WRAPPED_MARK] = true;
@@ -345,7 +393,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
       ctx.ui.notify(lookup.reason, "warning");
     }
     ctx.ui.notify(
-      "Hold-to-talk on — hold Space to dictate and release to transcribe. Shift+Space still types a space.",
+      "Hold-to-talk on — tap Space normally; hold Space past the warmup to dictate and release to transcribe.",
       "info",
     );
   }
