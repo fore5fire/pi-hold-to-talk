@@ -88,6 +88,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
   let pendingCommand: string | undefined;
   let phase: Phase = "idle";
   let holding = false;
+  let keyDown = false;
   let pressStartedAt = 0;
   let warnedProtocol = false;
 
@@ -106,6 +107,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
     pendingCommand = undefined;
     phase = "idle";
     holding = false;
+    keyDown = false;
   }
 
   function updateStatus(ctx: ExtensionContext | undefined): void {
@@ -205,6 +207,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
 
   function finishHold(): void {
     holding = false;
+    keyDown = false;
     const lookup = findVoiceCommand();
     const stop = () => {
       settleTimer = undefined;
@@ -245,16 +248,13 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
     if (!isSpace(data)) return undefined;
 
     if (isKeyRepeat(data)) {
-      return phase === "warmup" ||
-        phase === "starting" ||
-        phase === "settling"
-        ? { consume: true }
-        : undefined;
+      return keyDown ? { consume: true } : undefined;
     }
 
     if (isKeyRelease(data)) {
       if (phase === "warmup") {
         // Released during warmup: it was a normal Space tap. Keep the space.
+        keyDown = false;
         warmupTimer = clearTimer(warmupTimer);
         pendingRemoveSpace = undefined;
         pendingCommand = undefined;
@@ -268,8 +268,13 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
       return undefined;
     }
 
-    // Presses are handled in the editor wrapper so overlays keep their own
-    // Space key behavior.
+    // While Space is physically held, terminals without Kitty repeat events
+    // deliver auto-repeat as repeated presses. Swallow them so they neither
+    // reach the editor, nor Pi Voice's Space-to-stop listener.
+    if (keyDown) return { consume: true };
+
+    // Other presses are handled in the editor wrapper so overlays keep their
+    // own Space key behavior.
     return undefined;
   }
 
@@ -312,6 +317,12 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
         typeof getText === "function" &&
         getText.call(editor).trimStart().startsWith("/");
 
+      // A press while Space is already held/warming up is an auto-repeat
+      // (some terminals report repeats as plain presses): ignore it.
+      if (keyDown || phase === "warmup" || phase === "starting" || phase === "settling") {
+        return;
+      }
+
       // Insert the space immediately so ordinary typing never lags.
       original(" ");
 
@@ -326,6 +337,7 @@ export default function piHoldToTalk(pi: ExtensionAPI): void {
       const lookup = findVoiceCommand();
       if (!lookup.ok) return; // leave it as a normal typed space
 
+      keyDown = true;
       pendingRemoveSpace = () => original("\x7f");
       pendingCommand = lookup.command;
       phase = "warmup";
